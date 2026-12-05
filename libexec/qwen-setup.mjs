@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '0.1.5';
+export const VERSION = '0.1.6';
 export const MODEL = 'qwen3.8-27b';
 export const ENDPOINTS = {
   internal: 'http://10.66.66.19:8000/v1',
@@ -93,8 +93,30 @@ export function mcpEntry(uvx, platform = process.platform) {
   };
 }
 
+// 도구 설명은 매 요청의 기본 프롬프트에 실린다. 2026-12-05 기기 5대의 120일 호출 기록에서 0~1회였던 것만 뺀다.
+// 실측: Quetta Code 37,956→31,346 토큰(−17%), 공개 qwen 0.29.1 23,122→21,332(−7.7%). --all-tools 면 빼지 않는다.
+export const DENY_TOOLS = [
+  'cron_create', 'cron_delete', 'cron_list', 'enter_worktree', 'exit_worktree', 'get_goal', 'loop_wakeup',
+  'monitor', 'notebook_edit', 'read_mcp_resource', 'report_findings', 'update_goal',
+];
+export const QUETTA_EXCLUDE_TOOLS = [
+  'quetta_admin_create_scope', 'quetta_admin_create_workspace', 'quetta_admin_grant', 'quetta_admin_list_scopes',
+  'quetta_admin_requests', 'quetta_admin_resolve', 'quetta_admin_revoke_scope', 'quetta_browser_network',
+  'quetta_browser_storage', 'quetta_code_index', 'quetta_graphify_build', 'quetta_graphify_drop',
+  'quetta_graphify_god_nodes', 'quetta_graphify_path', 'quetta_help_answer', 'quetta_help_read_roots',
+  'quetta_laya_decision', 'quetta_multi_agent', 'quetta_routing_info', 'quetta_run_agent', 'quetta_session_tag',
+  'quetta_upload_process_all', 'quetta_workspace_request',
+];
+
+// 사용자가 이미 넣은 항목은 남기고 빠진 것만 더한다.
+function union(cur, want) {
+  const list = Array.isArray(cur) ? cur : [];
+  const extra = want.filter((n) => !list.includes(n));
+  return extra.length ? [...list, ...extra] : null;
+}
+
 // 바꿀 항목만 고친 사본과 바뀐 항목 목록을 돌려준다. 사용자가 넣은 다른 모델·MCP·훅·승인 모드는 건드리지 않는다.
-export function applySettings(cur, { baseUrl, uvx, platform = process.platform }) {
+export function applySettings(cur, { baseUrl, uvx, platform = process.platform, pruneTools = true }) {
   const s = structuredClone(isObj(cur) ? cur : {});
   const changes = [];
   const set = (label, ok, fn) => {
@@ -139,6 +161,16 @@ export function applySettings(cur, { baseUrl, uvx, platform = process.platform }
     const winOk = platform !== 'win32' || a.slice(-3).join(' ') === 'python -m quetta_agents_mcp.server';
     const okShape = a.includes(MCP_URL) && a.includes('mcp<2.0.0') && winOk;
     set('mcpServers.quetta-agents', okShape, () => (s.mcpServers['quetta-agents'] = isObj(cur2) ? { ...cur2, command: want2.command, args: want2.args, env: { ...want2.env, ...(cur2.env || {}) } } : want2));
+  }
+  if (pruneTools) {
+    if (!isObj(s.permissions)) s.permissions = {};
+    const deny = union(s.permissions.deny, DENY_TOOLS);
+    set('permissions.deny', !deny, () => (s.permissions.deny = deny));
+    const qa = isObj(s.mcpServers) ? s.mcpServers['quetta-agents'] : null;
+    if (isObj(qa)) {
+      const ex = union(qa.excludeTools, QUETTA_EXCLUDE_TOOLS);
+      set('mcpServers.quetta-agents.excludeTools', !ex, () => (qa.excludeTools = ex));
+    }
   }
   return { settings: s, changes };
 }
@@ -263,12 +295,13 @@ async function askKey() {
 }
 
 function parseArgs(argv) {
-  const o = { check: false, endpoint: 'auto', home: os.homedir(), mcp: true, rules: true };
+  const o = { check: false, endpoint: 'auto', home: os.homedir(), mcp: true, rules: true, pruneTools: true };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--check') o.check = true;
     else if (a === '--no-mcp') o.mcp = false;
     else if (a === '--no-rules') o.rules = false;
+    else if (a === '--all-tools') o.pruneTools = false;
     else if (a === '--endpoint') o.endpoint = argv[++i];
     else if (a === '--home') o.home = path.resolve(argv[++i]);
     else if (a === '--version' || a === '-V') o.version = true;
@@ -284,6 +317,7 @@ const HELP = 'qwen-setup ' + VERSION + ' — 공개 Qwen Code(qwen)를 AMCG 사�
   '  --endpoint auto|internal|public|<URL>   접속 주소(기본 auto: 리눅스 서버는 WireGuard 내부 주소, 노트북·PC 는 a-api.amcg.kr)\n' +
   '  --no-mcp                quetta-agents MCP 를 등록하지 않는다\n' +
   '  --no-rules              Quetta 규칙·훅(quetta-agents-mcp --write-claude-md)을 설치하지 않는다\n' +
+  '  --all-tools             거의 안 쓰는 도구를 빼지 않는다(기본은 빼서 기본 프롬프트를 줄인다)\n' +
   '  --home <dir>            다른 사용자 홈을 설정한다(관리자 원격 적용용)\n\n' +
   'API 키는 환경변수 ' + KEY_NAMES.join('/') + ', ~/.qwen/.env, ~/.quetta/.env 순으로 찾고 없으면 입력을 받는다.\n';
 
@@ -364,7 +398,7 @@ export async function main(argv) {
         continue;
       }
     }
-    const { settings, changes } = applySettings(cur, { baseUrl, uvx });
+    const { settings, changes } = applySettings(cur, { baseUrl, uvx, pruneTools: o.pruneTools });
     const ep = path.join(d, '.env');
     const envRaw = readText(ep) || '';
     const env = parseEnv(envRaw);

@@ -6,7 +6,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { applySettings, updateEnv, parseEnv, findKeys, MODEL, MCP_URL, ENV_KEY } from '../libexec/qwen-setup.mjs';
+import { applySettings, updateEnv, parseEnv, findKeys, MODEL, MCP_URL, ENV_KEY, DENY_TOOLS, QUETTA_EXCLUDE_TOOLS } from '../libexec/qwen-setup.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../libexec/qwen-setup.mjs', import.meta.url));
 
@@ -41,6 +41,33 @@ test('applySettings is idempotent', () => {
   const once = applySettings({}, { baseUrl: 'https://a/v1', uvx: '/u/uvx' }).settings;
   const twice = applySettings(once, { baseUrl: 'https://a/v1', uvx: '/u/uvx' });
   assert.deepEqual(twice.changes, []);
+});
+
+test('applySettings prunes rarely used tools but keeps what the user already listed', () => {
+  const cur = {
+    permissions: { deny: ['my_tool', 'cron_create'], allow: ['x'] },
+    mcpServers: { 'quetta-agents': { command: 'c', args: [], excludeTools: ['quetta_mine'] }, other: { command: 'o' } },
+  };
+  const { settings: s, changes } = applySettings(cur, { baseUrl: 'https://a/v1' });
+  assert.deepEqual(s.permissions.deny.slice(0, 2), ['my_tool', 'cron_create']);
+  for (const n of DENY_TOOLS) assert.ok(s.permissions.deny.includes(n), n);
+  assert.equal(s.permissions.deny.filter((n) => n === 'cron_create').length, 1);
+  assert.deepEqual(s.permissions.allow, ['x']);
+  const ex = s.mcpServers['quetta-agents'].excludeTools;
+  assert.equal(ex[0], 'quetta_mine');
+  for (const n of QUETTA_EXCLUDE_TOOLS) assert.ok(ex.includes(n), n);
+  assert.equal(s.mcpServers.other.excludeTools, undefined);
+  assert.ok(changes.includes('permissions.deny') && changes.includes('mcpServers.quetta-agents.excludeTools'));
+  assert.deepEqual(cur.permissions.deny, ['my_tool', 'cron_create'], 'input is not mutated');
+  assert.deepEqual(applySettings(s, { baseUrl: 'https://a/v1' }).changes, []);
+});
+
+test('applySettings with pruneTools false leaves tools alone and adds no excludeTools without the MCP', () => {
+  const kept = applySettings({}, { baseUrl: 'https://a/v1', pruneTools: false }).settings;
+  assert.equal(kept.permissions, undefined);
+  const noMcp = applySettings({}, { baseUrl: 'https://a/v1' }).settings;
+  assert.deepEqual(noMcp.permissions.deny, DENY_TOOLS);
+  assert.equal(noMcp.mcpServers, undefined);
 });
 
 test('updateEnv replaces only named keys and keeps comments', () => {
