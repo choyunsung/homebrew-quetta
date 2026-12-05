@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '0.1.2';
+export const VERSION = '0.1.3';
 export const MODEL = 'qwen3.8-27b';
 export const ENDPOINTS = {
   internal: 'http://10.66.66.19:8000/v1',
@@ -216,6 +216,24 @@ export function findKeys(dirs, environ = process.env) {
   return out;
 }
 
+// 저장된 키가 모두 거부되면 Quetta 관리형 시크릿에서 받는다. 마스터로 승인된 기기만 읽을 수 있다(그 밖은 403).
+async function managedKey(home) {
+  const env = parseEnv(readText(path.join(home, '.quetta-mcp.env')) || '');
+  const gw = (env.QUETTA_GATEWAY_URL || 'https://rag.quetta-soft.com').replace(/\/+$/, '');
+  if (!env.QUETTA_API_KEY || !gw.startsWith('https://')) return null;
+  try {
+    const r = await fetch(gw + '/admin/secrets/' + ENV_KEY + '/value', {
+      headers: { Authorization: 'Bearer ' + env.QUETTA_API_KEY, 'User-Agent': 'qwen-setup/' + VERSION },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (r.status !== 200) return null;
+    const v = (await r.json()).value;
+    return typeof v === 'string' && v ? { key: v, from: 'Quetta 관리형 시크릿 ' + ENV_KEY } : null;
+  } catch {
+    return null;
+  }
+}
+
 async function askKey() {
   if (!process.stdin.isTTY) return null;
   process.stdout.write('qwen API 키를 입력하세요(화면에 보이지 않음): ');
@@ -299,6 +317,10 @@ export async function main(argv) {
     return null;
   };
   let pick = keys.length ? await tryAll(keys) : null;
+  if (!pick) {
+    const m = await managedKey(home);
+    if (m) pick = await tryAll([m]);
+  }
   if (!pick && !o.check) {
     const k = await askKey();
     if (k) pick = await tryAll([{ key: k, from: '입력' }]);
