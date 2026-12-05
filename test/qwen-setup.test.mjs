@@ -6,7 +6,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { applySettings, updateEnv, parseEnv, MODEL, MCP_URL, ENV_KEY } from '../libexec/qwen-setup.mjs';
+import { applySettings, updateEnv, parseEnv, findKeys, MODEL, MCP_URL, ENV_KEY } from '../libexec/qwen-setup.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../libexec/qwen-setup.mjs', import.meta.url));
 
@@ -89,8 +89,11 @@ test('end to end: writes settings and .env, then --check reports no drift; bad J
     const r2 = await run(['--home', home, '--endpoint', url, '--check'], env);
     assert.match(r2.out, /\.qwen 맞음/);
     assert.equal(r2.code, 1, 'broken .quetta/settings.json still counts as drift');
-    const r3 = await run(['--home', home, '--endpoint', url], { ...env, [ENV_KEY]: 'bad' });
+    fs.writeFileSync(path.join(home, '.qwen', '.env'), 'OPENAI_API_KEY=bad\n');
+    fs.writeFileSync(path.join(home, '.qwen', 'settings.json'), '{}');
+    const r3 = await run(['--home', home, '--endpoint', url], env);
     assert.equal(r3.code, 2, r3.out);
+    assert.match(r3.out, /통과하는 API 키가 없습니다/);
   } finally {
     srv.close();
     fs.rmSync(home, { recursive: true, force: true });
@@ -104,8 +107,13 @@ test('refuses to write through a symlinked settings.json', async () => {
   fs.writeFileSync(target, '{}');
   fs.mkdirSync(path.join(home, '.qwen'));
   fs.symlinkSync(target, path.join(home, '.qwen', 'settings.json'));
-  const r = await run(['--home', home, '--endpoint', 'http://127.0.0.1:9/v1'], { PATH: path.dirname(process.execPath), HOME: home, [ENV_KEY]: 'k' });
+  const srv = http.createServer((req, res) => res.end('{}'));
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const url = 'http://127.0.0.1:' + srv.address().port + '/v1';
+  const r = await run(['--home', home, '--endpoint', url], { PATH: path.dirname(process.execPath), HOME: home, [ENV_KEY]: 'k' });
+  srv.close();
   assert.notEqual(r.code, 0);
+  assert.match(r.out, /심볼릭 링크라 쓰지 않습니다/);
   assert.equal(fs.readFileSync(target, 'utf8'), '{}');
   fs.rmSync(home, { recursive: true, force: true });
 });
@@ -115,9 +123,42 @@ test('skips a symlinked .qwen directory', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qs-'));
   const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'qs-other-'));
   fs.symlinkSync(elsewhere, path.join(home, '.qwen'));
-  const r = await run(['--home', home, '--endpoint', 'http://127.0.0.1:9/v1'], { PATH: path.dirname(process.execPath), HOME: home, [ENV_KEY]: 'k' });
+  const srv = http.createServer((req, res) => res.end('{}'));
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const url = 'http://127.0.0.1:' + srv.address().port + '/v1';
+  const r = await run(['--home', home, '--endpoint', url], { PATH: path.dirname(process.execPath), HOME: home, [ENV_KEY]: 'k' });
+  srv.close();
   assert.match(r.out, /심볼릭 링크라 건너뜁니다/);
   assert.deepEqual(fs.readdirSync(elsewhere), []);
   fs.rmSync(home, { recursive: true, force: true });
   fs.rmSync(elsewhere, { recursive: true, force: true });
+});
+
+test('findKeys collects every distinct candidate in order', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'qs-'));
+  fs.writeFileSync(path.join(d, '.env'), 'OPENAI_API_KEY=a\nQWEN_CODE_API_KEY=b\n');
+  fs.writeFileSync(path.join(d, 'settings.json'), JSON.stringify({ env: { OPENAI_API_KEY: 'a', QWEN_CODE_API_KEY: 'c' } }));
+  assert.deepEqual(findKeys([d], { OPENAI_API_KEY: 'z' }).map((c) => c.key), ['z', 'b', 'a', 'c']);
+  fs.rmSync(d, { recursive: true, force: true });
+});
+
+test('a rejected first key falls through to a later one that works', async () => {
+  const srv = http.createServer((req, res) => {
+    res.statusCode = req.headers.authorization === 'Bearer good' ? 200 : 401;
+    res.end('{}');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const url = 'http://127.0.0.1:' + srv.address().port + '/v1';
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qs-'));
+  fs.mkdirSync(path.join(home, '.qwen'));
+  fs.writeFileSync(path.join(home, '.qwen', '.env'), 'OPENAI_API_KEY=stale\nQWEN_CODE_API_KEY=good\n');
+  try {
+    const r = await run(['--home', home, '--endpoint', url], { PATH: path.dirname(process.execPath), HOME: home });
+    assert.equal(r.code, 0, r.out);
+    const e = parseEnv(fs.readFileSync(path.join(home, '.qwen', '.env'), 'utf8'));
+    assert.equal(e.OPENAI_API_KEY, 'good');
+  } finally {
+    srv.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

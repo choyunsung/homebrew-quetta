@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '0.1.1';
+export const VERSION = '0.1.2';
 export const MODEL = 'qwen3.8-27b';
 export const ENDPOINTS = {
   internal: 'http://10.66.66.19:8000/v1',
@@ -162,9 +162,19 @@ function backup(p, text, stamp) {
 }
 
 // WireGuard 로 가는 경로가 있을 때만 내부 주소(평문 HTTP)에 키를 보낸다. 다른 망에서 같은 IP 를 쓰는 장비에 키가 새지 않게.
+// 2026-12-05 nvidia-a100: 내부 주소가 자기 자신이면 경로가 'local … dev lo' 로 나와 WireGuard 로 보지 않았다.
+// 맥은 WireGuard 가 utun 인터페이스로 잡힌다.
 function viaWireGuard(ip) {
-  const r = spawnSync('ip', ['route', 'get', ip], { encoding: 'utf8' });
-  return r.status === 0 && /\bdev\s+wg\S*/.test(r.stdout || '');
+  if (process.platform === 'linux') {
+    const r = spawnSync('ip', ['route', 'get', ip], { encoding: 'utf8' });
+    const out = r.stdout || '';
+    return r.status === 0 && (/^local\s/.test(out) || /\bdev\s+wg\S*/.test(out));
+  }
+  if (process.platform === 'darwin') {
+    const r = spawnSync('route', ['-n', 'get', ip], { encoding: 'utf8' });
+    return r.status === 0 && /interface:\s*utun\d+/.test(r.stdout || '');
+  }
+  return false;
 }
 
 function which(name, home = os.homedir()) {
@@ -188,17 +198,22 @@ async function probe(baseUrl, key) {
   }
 }
 
-function findKey(home, dirs) {
-  for (const k of KEY_NAMES) if (process.env[k]) return { key: process.env[k], from: '환경변수 ' + k };
+// 키 후보를 모두 모은다. 기기마다 .env·settings 에 다른 키가 남아 있어(2026-12-05 맥북에어2: .env 키가 a-api 에서 401) 앞의 하나만 믿지 않는다.
+export function findKeys(dirs, environ = process.env) {
+  const out = [];
+  const add = (key, from) => {
+    if (key && !out.some((c) => c.key === key)) out.push({ key, from });
+  };
+  for (const k of KEY_NAMES) add(environ[k], '환경변수 ' + k);
   for (const d of dirs) {
     const env = parseEnv(readText(path.join(d, '.env')) || '');
-    for (const k of KEY_NAMES) if (env[k]) return { key: env[k], from: path.join(d, '.env') };
+    for (const k of KEY_NAMES) add(env[k], path.join(d, '.env'));
     try {
       const s = JSON.parse(stripBom(readText(path.join(d, 'settings.json')) || '{}'));
-      for (const k of KEY_NAMES) if (s.env && s.env[k]) return { key: s.env[k], from: path.join(d, 'settings.json') };
+      for (const k of KEY_NAMES) add(s.env && s.env[k], path.join(d, 'settings.json'));
     } catch {}
   }
-  return null;
+  return out;
 }
 
 async function askKey() {
@@ -266,31 +281,35 @@ export async function main(argv) {
   console.log('qwen-setup ' + VERSION + ' · 홈 ' + home + ' · qwen ' + (qwenBin || '없음'));
   if (!qwenBin) console.log('  ! qwen 이 없습니다. 설치: npm install -g @qwen-code/qwen-code (맥은 brew install qwen-code 도 됨)');
 
-  let found = findKey(home, dirs);
-  if (!found && !o.check) {
-    const k = await askKey();
-    if (k) found = { key: k, from: '입력' };
-  }
-  if (!found) {
-    console.error('  ✗ API 키를 찾지 못했습니다. ' + ENV_KEY + '=<키> qwen-setup 으로 넘기거나 터미널에서 직접 실행해 입력하세요.');
-    return 2;
-  }
-  console.log('  키: ' + found.from + '에서 읽음');
+  const keys = findKeys(dirs);
+  const wg = viaWireGuard(new URL(ENDPOINTS.internal).hostname);
+  let order;
+  if (o.endpoint === 'internal' || o.endpoint === 'public') order = [ENDPOINTS[o.endpoint]];
+  else if (o.endpoint && o.endpoint !== 'auto') order = [o.endpoint.replace(/\/+$/, '')];
+  else if (process.platform === 'linux' && wg) order = [ENDPOINTS.internal, ENDPOINTS.public];
+  // 노트북·PC 는 WireGuard 가 꺼지면 내부 주소가 끊기므로 공개 주소를 먼저 쓰고, 공개 주소가 이 키를 받지 않을 때만 내부로 간다.
+  else order = wg ? [ENDPOINTS.public, ENDPOINTS.internal] : [ENDPOINTS.public];
 
-  let baseUrl;
-  if (o.endpoint === 'internal' || o.endpoint === 'public') baseUrl = ENDPOINTS[o.endpoint];
-  else if (o.endpoint && o.endpoint !== 'auto') baseUrl = o.endpoint.replace(/\/+$/, '');
-  else {
-    // 노트북·PC 는 WireGuard 가 꺼지면 내부 주소가 끊기므로 어디서나 되는 공개 주소를 쓴다.
-    const server = process.platform === 'linux' && viaWireGuard(new URL(ENDPOINTS.internal).hostname);
-    baseUrl = server && (await probe(ENDPOINTS.internal, found.key)) === 200 ? ENDPOINTS.internal : ENDPOINTS.public;
+  const tryAll = async (cands) => {
+    for (const url of order) for (const c of cands) {
+      const code = await probe(url, c.key);
+      if (code === 200) return { baseUrl: url, found: c, code };
+      console.log('  - ' + url + ' · ' + c.from + ' → ' + (code ? 'HTTP ' + code : '응답 없음'));
+    }
+    return null;
+  };
+  let pick = keys.length ? await tryAll(keys) : null;
+  if (!pick && !o.check) {
+    const k = await askKey();
+    if (k) pick = await tryAll([{ key: k, from: '입력' }]);
   }
-  const code = await probe(baseUrl, found.key);
-  console.log('  접속 주소: ' + baseUrl + ' → ' + (code === 200 ? '200 정상' : code ? 'HTTP ' + code : '응답 없음'));
-  if (code === 401 || code === 403) {
-    console.error('  ✗ 키가 거부됐습니다(' + found.from + '). 올바른 키를 ' + ENV_KEY + ' 로 넘겨 다시 실행하세요.');
+  if (!pick) {
+    console.error('  ✗ 통과하는 API 키가 없습니다. ' + ENV_KEY + '=<키> qwen-setup 으로 넘기거나 터미널에서 직접 실행해 입력하세요.');
     return 2;
   }
+  const { baseUrl, found } = pick;
+  console.log('  키: ' + found.from + ' · 접속 주소: ' + baseUrl + ' → 200 정상');
+  if (baseUrl === ENDPOINTS.internal && process.platform !== 'linux') console.log('  ! 공개 주소가 이 키를 받지 않아 WireGuard 내부 주소로 맞췄습니다. WireGuard 가 꺼지면 접속되지 않습니다.');
 
   const hasQuettaKey = fs.existsSync(path.join(home, '.quetta-mcp.env'));
   const uvx = o.mcp && hasQuettaKey ? which('uvx', home) : null;
