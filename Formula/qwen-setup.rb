@@ -1,8 +1,8 @@
 class QwenSetup < Formula
   desc "Configure the public Qwen Code CLI for the AMCG in-house model"
   homepage "https://github.com/choyunsung/homebrew-quetta"
-  url "https://github.com/choyunsung/homebrew-quetta/archive/refs/tags/v0.1.2.tar.gz"
-  sha256 "8a67365e40222fb67717fc7b39f76c9ad3df07052f39d4abb677bf0d9ec1ea94"
+  url "https://github.com/choyunsung/homebrew-quetta/archive/refs/tags/v0.1.3.tar.gz"
+  sha256 "0a94a218a3849e7c000e74e4ccb109b9568abe2ffe3c0046e372592eb9107247"
   license "MIT"
 
   depends_on "node"
