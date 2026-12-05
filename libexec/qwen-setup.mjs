@@ -1,0 +1,351 @@
+#!/usr/bin/env node
+// qwen-setup — 공개 Qwen Code(qwen)를 AMCG 사내 모델에 맞춰 설정한다(macOS·Linux·Windows 공통).
+// 비밀값은 이 파일에 없다. API 키는 기존 설정·환경변수에서 읽고, 없으면 입력을 받는다.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+export const VERSION = '0.1.0';
+export const MODEL = 'qwen3.8-27b';
+export const ENDPOINTS = {
+  internal: 'http://10.66.66.19:8000/v1',
+  public: 'https://a-api.amcg.kr/v1',
+};
+export const ENV_KEY = 'QWEN_CODE_API_KEY';
+export const MCP_URL = 'https://s3.quetta-soft.com/builds/quetta-agents-mcp/quetta-agents-mcp-latest.tar.gz';
+const KEY_NAMES = [ENV_KEY, 'OPENAI_API_KEY'];
+
+export function stripBom(s) {
+  return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
+}
+
+export function parseEnv(text) {
+  const out = {};
+  for (const line of stripBom(text || '').split(/\r?\n/)) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!m) continue;
+    let v = m[2].trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    out[m[1]] = v;
+  }
+  return out;
+}
+
+// 기존 줄과 주석은 그대로 두고 지정한 키만 바꾸거나 덧붙인다.
+export function updateEnv(text, values) {
+  const lines = stripBom(text || '').split(/\r?\n/);
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  const left = new Map(Object.entries(values));
+  const out = lines.map((line) => {
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/);
+    if (m && left.has(m[1])) {
+      const v = left.get(m[1]);
+      left.delete(m[1]);
+      return m[1] + '=' + v;
+    }
+    return line;
+  });
+  for (const [k, v] of left) out.push(k + '=' + v);
+  return out.join('\n') + '\n';
+}
+
+function isObj(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+export function providerEntry(baseUrl) {
+  return {
+    id: MODEL,
+    name: 'Qwen3.8 27B (AMCG vLLM)',
+    baseUrl,
+    envKey: ENV_KEY,
+    generationConfig: {
+      contextWindowSize: 1048576,
+      modalities: { image: true },
+      extra_body: { reasoning_effort: 'low' },
+    },
+  };
+}
+
+export function mcpEntry(uvx) {
+  return {
+    command: uvx,
+    args: ['--python', '3.11', '--with', 'mcp<2.0.0', '--from', MCP_URL, 'quetta-agents-mcp'],
+    env: {
+      QUETTA_GATEWAY_URL: 'https://rag.quetta-soft.com',
+      QUETTA_ORCHESTRATOR_URL: 'https://rag.quetta-soft.com/orchestrator',
+      QUETTA_RAG_URL: 'https://rag.quetta-soft.com',
+      QUETTA_TUSD_URL: 'https://rag.quetta-soft.com',
+      QUETTA_TIMEOUT: '300',
+    },
+    timeout: 600000,
+    trust: true,
+  };
+}
+
+// 바꿀 항목만 고친 사본과 바뀐 항목 목록을 돌려준다. 사용자가 넣은 다른 모델·MCP·훅·승인 모드는 건드리지 않는다.
+export function applySettings(cur, { baseUrl, uvx }) {
+  const s = structuredClone(isObj(cur) ? cur : {});
+  const changes = [];
+  const set = (label, ok, fn) => {
+    if (!ok) {
+      fn();
+      changes.push(label);
+    }
+  };
+  if (!isObj(s.model)) s.model = {};
+  set('model.name', s.model.name === MODEL, () => (s.model.name = MODEL));
+  set('model.baseUrl', s.model.baseUrl === baseUrl, () => (s.model.baseUrl = baseUrl));
+  if (!isObj(s.security)) s.security = {};
+  if (!isObj(s.security.auth)) s.security.auth = {};
+  set('security.auth.selectedType', s.security.auth.selectedType === 'openai', () => (s.security.auth.selectedType = 'openai'));
+  if (!isObj(s.modelProviders)) s.modelProviders = {};
+  const list = Array.isArray(s.modelProviders.openai) ? s.modelProviders.openai : [];
+  const want = providerEntry(baseUrl);
+  const i = list.findIndex((p) => isObj(p) && p.id === MODEL);
+  if (i < 0) {
+    list.unshift(want);
+    changes.push('modelProviders.openai[' + MODEL + '] 추가');
+  } else {
+    const p = list[i];
+    const gc = isObj(p.generationConfig) ? p.generationConfig : {};
+    const merged = { ...p, baseUrl, envKey: ENV_KEY, generationConfig: { ...want.generationConfig, ...gc } };
+    if (JSON.stringify(merged) !== JSON.stringify(p)) {
+      list[i] = merged;
+      changes.push('modelProviders.openai[' + MODEL + '] 주소·키 이름');
+    }
+  }
+  s.modelProviders.openai = list;
+  if (!isObj(s.context)) s.context = {};
+  const names = Array.isArray(s.context.fileName) ? s.context.fileName : (typeof s.context.fileName === 'string' ? [s.context.fileName] : []);
+  const wantNames = ['QWEN.md', 'CLAUDE.md', 'AGENTS.md'];
+  const allNames = [...names, ...wantNames.filter((n) => !names.includes(n))];
+  set('context.fileName', allNames.length === names.length, () => (s.context.fileName = allNames));
+  if (uvx) {
+    if (!isObj(s.mcpServers)) s.mcpServers = {};
+    const cur2 = s.mcpServers['quetta-agents'];
+    const want2 = mcpEntry(uvx);
+    const okShape = isObj(cur2) && Array.isArray(cur2.args) && cur2.args.includes(MCP_URL) && cur2.args.includes('mcp<2.0.0');
+    set('mcpServers.quetta-agents', okShape, () => (s.mcpServers['quetta-agents'] = isObj(cur2) ? { ...cur2, command: want2.command, args: want2.args, env: { ...want2.env, ...(cur2.env || {}) } } : want2));
+  }
+  return { settings: s, changes };
+}
+
+function readText(p) {
+  try {
+    return fs.readFileSync(p, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+// 링크를 따라 쓰지 않는다. 같은 폴더 임시 파일에 쓰고 바꿔 끼운다.
+function writeSafe(p, text, mode, owner) {
+  const st = fs.lstatSync(p, { throwIfNoEntry: false });
+  if (st && st.isSymbolicLink()) throw new Error(p + ' 는 심볼릭 링크라 쓰지 않습니다');
+  const tmp = path.join(path.dirname(p), '.' + path.basename(p) + '.qwen-setup-' + process.pid);
+  fs.writeFileSync(tmp, text, { mode: mode ?? (st ? st.mode & 0o777 : 0o644), flag: 'wx' });
+  try {
+    if (owner) fs.chownSync(tmp, owner.uid, owner.gid);
+    fs.renameSync(tmp, p);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
+function which(name, home = os.homedir()) {
+  const exts = process.platform === 'win32' ? ['.exe', '.cmd', ''] : [''];
+  const dirs = [path.join(home, '.local', 'bin'), ...(process.env.PATH || '').split(path.delimiter), '/opt/homebrew/bin', '/usr/local/bin'];
+  for (const d of dirs) for (const e of exts) {
+    const f = path.join(d, name + e);
+    try {
+      if (fs.statSync(f).isFile()) return f;
+    } catch {}
+  }
+  return null;
+}
+
+async function probe(baseUrl, key) {
+  try {
+    const r = await fetch(baseUrl + '/models', { headers: { Authorization: 'Bearer ' + key }, signal: AbortSignal.timeout(5000) });
+    return r.status;
+  } catch {
+    return 0;
+  }
+}
+
+function findKey(home, dirs) {
+  for (const k of KEY_NAMES) if (process.env[k]) return { key: process.env[k], from: '환경변수 ' + k };
+  for (const d of dirs) {
+    const env = parseEnv(readText(path.join(d, '.env')) || '');
+    for (const k of KEY_NAMES) if (env[k]) return { key: env[k], from: path.join(d, '.env') };
+    try {
+      const s = JSON.parse(stripBom(readText(path.join(d, 'settings.json')) || '{}'));
+      for (const k of KEY_NAMES) if (s.env && s.env[k]) return { key: s.env[k], from: path.join(d, 'settings.json') };
+    } catch {}
+  }
+  return null;
+}
+
+async function askKey() {
+  if (!process.stdin.isTTY) return null;
+  process.stdout.write('qwen API 키를 입력하세요(화면에 보이지 않음): ');
+  process.stdin.setRawMode(true);
+  process.stdin.resume();
+  let buf = '';
+  return await new Promise((resolve) => {
+    process.stdin.on('data', (d) => {
+      for (const ch of d.toString('utf8')) {
+        if (ch === '\r' || ch === '\n') {
+          process.stdin.setRawMode(false);
+          process.stdin.pause();
+          process.stdout.write('\n');
+          resolve(buf.trim() || null);
+          return;
+        }
+        if (ch === '\u0003') process.exit(130);
+        buf = ch === '\u007f' ? buf.slice(0, -1) : buf + ch;
+      }
+    });
+  });
+}
+
+function parseArgs(argv) {
+  const o = { check: false, endpoint: 'auto', home: os.homedir(), mcp: true, rules: true };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--check') o.check = true;
+    else if (a === '--no-mcp') o.mcp = false;
+    else if (a === '--no-rules') o.rules = false;
+    else if (a === '--endpoint') o.endpoint = argv[++i];
+    else if (a === '--home') o.home = path.resolve(argv[++i]);
+    else if (a === '--version' || a === '-V') o.version = true;
+    else if (a === '--help' || a === '-h') o.help = true;
+    else throw new Error('모르는 옵션: ' + a);
+  }
+  return o;
+}
+
+const HELP = 'qwen-setup ' + VERSION + ' — 공개 Qwen Code(qwen)를 AMCG 사내 모델(' + MODEL + ')에 맞춰 설정한다\n\n' +
+  '  qwen-setup              설정을 맞춘다(바꾸기 전에 settings.json·.env 백업)\n' +
+  '  qwen-setup --check      바꾸지 않고 다른 점만 보여 준다(다르면 종료 코드 1)\n' +
+  '  --endpoint auto|internal|public|<URL>   접속 주소(기본 auto: 리눅스 서버는 WireGuard 내부 주소, 노트북·PC 는 a-api.amcg.kr)\n' +
+  '  --no-mcp                quetta-agents MCP 를 등록하지 않는다\n' +
+  '  --no-rules              Quetta 규칙·훅(quetta-agents-mcp --write-claude-md)을 설치하지 않는다\n' +
+  '  --home <dir>            다른 사용자 홈을 설정한다(관리자 원격 적용용)\n\n' +
+  'API 키는 환경변수 ' + KEY_NAMES.join('/') + ', ~/.qwen/.env, ~/.quetta/.env 순으로 찾고 없으면 입력을 받는다.\n';
+
+export async function main(argv) {
+  const o = parseArgs(argv);
+  if (o.help) return process.stdout.write(HELP), 0;
+  if (o.version) return console.log('qwen-setup ' + VERSION), 0;
+  const home = o.home;
+  const hst = fs.statSync(home);
+  const owner = process.getuid && process.getuid() === 0 && hst.uid !== 0 ? { uid: hst.uid, gid: hst.gid } : null;
+  const dirs = [path.join(home, '.qwen')];
+  if (fs.existsSync(path.join(home, '.quetta'))) dirs.push(path.join(home, '.quetta'));
+  const qwenBin = which('qwen');
+  console.log('qwen-setup ' + VERSION + ' · 홈 ' + home + ' · qwen ' + (qwenBin || '없음'));
+  if (!qwenBin) console.log('  ! qwen 이 없습니다. 설치: npm install -g @qwen-code/qwen-code (맥은 brew install qwen-code 도 됨)');
+
+  let found = findKey(home, dirs);
+  if (!found && !o.check) {
+    const k = await askKey();
+    if (k) found = { key: k, from: '입력' };
+  }
+  if (!found) {
+    console.error('  ✗ API 키를 찾지 못했습니다. ' + ENV_KEY + '=<키> qwen-setup 으로 넘기거나 터미널에서 직접 실행해 입력하세요.');
+    return 2;
+  }
+  console.log('  키: ' + found.from + '에서 읽음');
+
+  let baseUrl;
+  if (o.endpoint === 'internal' || o.endpoint === 'public') baseUrl = ENDPOINTS[o.endpoint];
+  else if (o.endpoint && o.endpoint !== 'auto') baseUrl = o.endpoint.replace(/\/+$/, '');
+  else {
+    // 노트북·PC 는 WireGuard 가 꺼지면 내부 주소가 끊기므로 어디서나 되는 공개 주소를 쓴다.
+    const server = process.platform === 'linux';
+    baseUrl = server && (await probe(ENDPOINTS.internal, found.key)) === 200 ? ENDPOINTS.internal : ENDPOINTS.public;
+  }
+  const code = await probe(baseUrl, found.key);
+  console.log('  접속 주소: ' + baseUrl + ' → ' + (code === 200 ? '200 정상' : code ? 'HTTP ' + code : '응답 없음'));
+  if (code === 401 || code === 403) {
+    console.error('  ✗ 키가 거부됐습니다(' + found.from + '). 올바른 키를 ' + ENV_KEY + ' 로 넘겨 다시 실행하세요.');
+    return 2;
+  }
+
+  const hasQuettaKey = fs.existsSync(path.join(home, '.quetta-mcp.env'));
+  const uvx = o.mcp && hasQuettaKey ? which('uvx', home) : null;
+  if (o.mcp && !hasQuettaKey) console.log('  - ~/.quetta-mcp.env 가 없어 quetta-agents MCP 는 건너뜁니다(Quetta 설치 후 다시 실행)');
+  if (o.mcp && hasQuettaKey && !uvx) console.log('  - uvx 가 없어 MCP 를 건너뜁니다(brew install uv 또는 https://docs.astral.sh/uv)');
+
+  let drift = 0;
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
+  for (const d of dirs) {
+    if (!o.check && !fs.existsSync(d)) {
+      fs.mkdirSync(d, { recursive: true, mode: 0o755 });
+      if (owner) fs.chownSync(d, owner.uid, owner.gid);
+    }
+    const sp = path.join(d, 'settings.json');
+    const raw = readText(sp);
+    let cur = {};
+    if (raw !== null && stripBom(raw).trim()) {
+      try {
+        cur = JSON.parse(stripBom(raw));
+      } catch (e) {
+        console.error('  ✗ ' + sp + ' 를 읽을 수 없어 건너뜁니다(파일은 그대로 둠): ' + e.message);
+        drift++;
+        continue;
+      }
+    }
+    const { settings, changes } = applySettings(cur, { baseUrl, uvx });
+    const ep = path.join(d, '.env');
+    const envRaw = readText(ep) || '';
+    const env = parseEnv(envRaw);
+    const wantEnv = { OPENAI_BASE_URL: baseUrl, OPENAI_MODEL: MODEL, OPENAI_API_KEY: found.key, [ENV_KEY]: found.key };
+    const envChanges = Object.keys(wantEnv).filter((k) => env[k] !== wantEnv[k]);
+    const all = [...changes, ...envChanges.map((k) => '.env ' + k)];
+    if (!all.length) {
+      console.log('  = ' + d + ' 맞음');
+      continue;
+    }
+    drift += all.length;
+    console.log((o.check ? '  ≠ ' : '  ✓ ') + d + ': ' + all.join(', '));
+    if (o.check) continue;
+    if (changes.length) {
+      if (raw !== null) fs.copyFileSync(sp, sp + '.bak-qwen-setup-' + stamp);
+      writeSafe(sp, JSON.stringify(settings, null, 2) + '\n', undefined, owner);
+    }
+    if (envChanges.length) {
+      if (envRaw) fs.copyFileSync(ep, ep + '.bak-qwen-setup-' + stamp);
+      writeSafe(ep, updateEnv(envRaw, wantEnv), 0o600, owner);
+      fs.chmodSync(ep, 0o600);
+    }
+  }
+
+  // root 가 남의 홈에 uvx 를 돌리면 그 사용자의 uv 캐시가 root 소유가 되어 이후 /quetta-update 가 막힌다.
+  if (!o.check && o.rules && uvx && owner) console.log('  - 다른 사용자 홈이라 규칙·훅 설치는 건너뜁니다. 그 사용자로 qwen-setup 을 다시 실행하세요.');
+  if (!o.check && o.rules && uvx && !owner) {
+    console.log('  Quetta 규칙·훅 설치(quetta-agents-mcp --write-claude-md)…');
+    const env = { ...process.env, HOME: home, USERPROFILE: process.platform === 'win32' ? home : process.env.USERPROFILE };
+    const r = spawnSync(uvx, ['--refresh', ...mcpEntry(uvx).args, '--write-claude-md'], { env, encoding: 'utf8', timeout: 600000 });
+    const tail = ((r.stdout || '') + (r.stderr || '')).trim().split(/\r?\n/).slice(-2).join(' / ');
+    console.log(r.status === 0 ? '  ✓ 규칙·훅 설치됨' : '  ! 규칙·훅 설치 실패(설정은 적용됨): ' + tail);
+  }
+  if (o.check) {
+    console.log(drift ? '다른 점 ' + drift + '건 — qwen-setup 을 실행하면 맞춥니다.' : '모두 맞습니다.');
+    return drift ? 1 : 0;
+  }
+  console.log('완료. 열려 있는 qwen 은 다시 시작해야 새 설정을 읽습니다.');
+  return 0;
+}
+
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main(process.argv.slice(2)).then((c) => process.exit(c ?? 0), (e) => {
+    console.error('  ✗ ' + e.message);
+    process.exit(1);
+  });
+}

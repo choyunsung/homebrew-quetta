@@ -1,0 +1,4 @@
+#!/bin/sh
+# Homebrew 밖에서 쓸 때의 실행기. brew 설치본은 포뮬러가 node 경로를 고정한 실행기를 따로 만든다.
+here=$(cd "$(dirname "$0")/.." && pwd)
+exec node "$here/libexec/qwen-setup.mjs" "$@"

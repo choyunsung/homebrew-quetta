@@ -1,0 +1,37 @@
+# homebrew-quetta
+
+공개 Qwen Code(`qwen`)를 AMCG 사내 모델(qwen3.8-27b)에 맞춰 설정하는 `qwen-setup` 명령입니다.
+
+## 설치와 실행
+
+macOS (Homebrew):
+
+```sh
+brew tap choyunsung/quetta
+brew install qwen-setup
+qwen-setup            # 설정을 맞춘다
+qwen-setup --check    # 다른 점만 본다
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/choyunsung/homebrew-quetta/main/install.ps1 | iex
+```
+
+Linux: `node libexec/qwen-setup.mjs` 를 직접 실행합니다.
+
+## 하는 일
+
+- `~/.qwen/settings.json` 의 모델·접속 주소·인증 방식과 `~/.qwen/.env` 를 맞춥니다. `~/.quetta` 가 있으면 그쪽도 맞춥니다.
+- 사용자가 넣은 다른 모델·MCP·훅·승인 모드는 건드리지 않습니다. 바꾸기 전에 `.bak-qwen-setup-<시각>` 으로 백업합니다.
+- `~/.quetta-mcp.env` 가 있으면 quetta-agents MCP 를 등록하고 Quetta 규칙·훅을 설치합니다.
+- 접속 주소는 `--endpoint auto`(기본)일 때 리눅스 서버는 WireGuard 내부 주소, 노트북·PC 는 `https://a-api.amcg.kr/v1` 입니다.
+
+이 저장소에는 API 키가 없습니다. 키는 환경변수 `QWEN_CODE_API_KEY`·`OPENAI_API_KEY`, `~/.qwen/.env`, `~/.quetta/.env` 에서 읽고, 없으면 입력을 받습니다.
+
+## 시험
+
+```sh
+npm test
+```

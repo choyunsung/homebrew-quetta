@@ -1,0 +1,111 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { applySettings, updateEnv, parseEnv, MODEL, MCP_URL, ENV_KEY } from '../libexec/qwen-setup.mjs';
+
+const SCRIPT = fileURLToPath(new URL('../libexec/qwen-setup.mjs', import.meta.url));
+
+test('applySettings keeps user providers, MCP servers, hooks and approval mode', () => {
+  const cur = {
+    model: { name: 'other', baseUrl: 'http://old/v1' },
+    modelProviders: { openai: [{ id: 'gpt', baseUrl: 'x' }, { id: MODEL, baseUrl: 'http://old/v1', envKey: 'OLD', generationConfig: { contextWindowSize: 655360 } }] },
+    mcpServers: { mine: { command: 'x' } },
+    hooks: { Stop: [{ hooks: [] }] },
+    tools: { approvalMode: 'yolo' },
+    context: { fileName: 'QWEN.md' },
+  };
+  const { settings: s, changes } = applySettings(cur, { baseUrl: 'https://a/v1', uvx: '/u/uvx' });
+  assert.equal(s.model.name, MODEL);
+  assert.equal(s.model.baseUrl, 'https://a/v1');
+  assert.equal(s.security.auth.selectedType, 'openai');
+  assert.equal(s.modelProviders.openai[0].id, 'gpt');
+  const p = s.modelProviders.openai[1];
+  assert.equal(p.baseUrl, 'https://a/v1');
+  assert.equal(p.envKey, ENV_KEY);
+  assert.equal(p.generationConfig.contextWindowSize, 655360, 'user tuning wins');
+  assert.deepEqual(s.mcpServers.mine, { command: 'x' });
+  assert.ok(s.mcpServers['quetta-agents'].args.includes(MCP_URL));
+  assert.deepEqual(s.hooks, cur.hooks);
+  assert.equal(s.tools.approvalMode, 'yolo');
+  assert.deepEqual(s.context.fileName, ['QWEN.md', 'CLAUDE.md', 'AGENTS.md']);
+  assert.ok(changes.length >= 5);
+  assert.equal(cur.model.name, 'other', 'input is not mutated');
+});
+
+test('applySettings is idempotent', () => {
+  const once = applySettings({}, { baseUrl: 'https://a/v1', uvx: '/u/uvx' }).settings;
+  const twice = applySettings(once, { baseUrl: 'https://a/v1', uvx: '/u/uvx' });
+  assert.deepEqual(twice.changes, []);
+});
+
+test('updateEnv replaces only named keys and keeps comments', () => {
+  const t = '# c\nexport OPENAI_MODEL=old\nOTHER=1\n';
+  const out = updateEnv(t, { OPENAI_MODEL: MODEL, NEW: 'v' });
+  assert.equal(out, '# c\nOPENAI_MODEL=' + MODEL + '\nOTHER=1\nNEW=v\n');
+  assert.deepEqual(parseEnv('﻿A="b"\n'), { A: 'b' });
+});
+
+function run(args, env) {
+  return new Promise((resolve) => {
+    const p = spawn(process.execPath, [SCRIPT, ...args], { env });
+    let out = '';
+    p.stdout.on('data', (d) => (out += d));
+    p.stderr.on('data', (d) => (out += d));
+    p.on('close', (code) => resolve({ code, out }));
+  });
+}
+
+test('end to end: writes settings and .env, then --check reports no drift; bad JSON is left alone', async () => {
+  const srv = http.createServer((req, res) => {
+    res.statusCode = req.headers.authorization === 'Bearer good' ? 200 : 401;
+    res.end('{}');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const url = 'http://127.0.0.1:' + srv.address().port + '/v1';
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qs-'));
+  fs.mkdirSync(path.join(home, '.qwen'));
+  fs.writeFileSync(path.join(home, '.qwen', '.env'), 'OPENAI_API_KEY=good\nKEEP=1\n');
+  fs.writeFileSync(path.join(home, '.qwen', 'settings.json'), '﻿{"mcpServers":{"mine":{"command":"x"}}}');
+  fs.mkdirSync(path.join(home, '.quetta'));
+  fs.writeFileSync(path.join(home, '.quetta', 'settings.json'), '{broken');
+  const env = { PATH: path.dirname(process.execPath), HOME: home };
+  try {
+    const r1 = await run(['--home', home, '--endpoint', url], env);
+    assert.equal(r1.code, 0, r1.out);
+    const s = JSON.parse(fs.readFileSync(path.join(home, '.qwen', 'settings.json'), 'utf8'));
+    assert.equal(s.model.baseUrl, url);
+    assert.deepEqual(s.mcpServers, { mine: { command: 'x' } }, 'no quetta MCP without ~/.quetta-mcp.env');
+    const e = parseEnv(fs.readFileSync(path.join(home, '.qwen', '.env'), 'utf8'));
+    assert.equal(e[ENV_KEY], 'good');
+    assert.equal(e.KEEP, '1');
+    if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(home, '.qwen', '.env')).mode & 0o777, 0o600);
+    assert.equal(fs.readFileSync(path.join(home, '.quetta', 'settings.json'), 'utf8'), '{broken');
+    assert.ok(fs.readdirSync(path.join(home, '.qwen')).some((f) => f.startsWith('settings.json.bak-qwen-setup-')));
+    const r2 = await run(['--home', home, '--endpoint', url, '--check'], env);
+    assert.match(r2.out, /\.qwen 맞음/);
+    assert.equal(r2.code, 1, 'broken .quetta/settings.json still counts as drift');
+    const r3 = await run(['--home', home, '--endpoint', url], { ...env, [ENV_KEY]: 'bad' });
+    assert.equal(r3.code, 2, r3.out);
+  } finally {
+    srv.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('refuses to write through a symlinked settings.json', async () => {
+  if (process.platform === 'win32') return;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qs-'));
+  const target = path.join(home, 'target.json');
+  fs.writeFileSync(target, '{}');
+  fs.mkdirSync(path.join(home, '.qwen'));
+  fs.symlinkSync(target, path.join(home, '.qwen', 'settings.json'));
+  const r = await run(['--home', home, '--endpoint', 'http://127.0.0.1:9/v1'], { PATH: path.dirname(process.execPath), HOME: home, [ENV_KEY]: 'k' });
+  assert.notEqual(r.code, 0);
+  assert.equal(fs.readFileSync(target, 'utf8'), '{}');
+  fs.rmSync(home, { recursive: true, force: true });
+});
