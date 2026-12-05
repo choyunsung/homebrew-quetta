@@ -8,6 +8,7 @@ macOS (Homebrew):
 
 ```sh
 brew tap choyunsung/quetta
+brew trust choyunsung/quetta   # 최근 Homebrew 는 외부 tap 을 한 번 신뢰해야 설치된다
 brew install qwen-setup
 qwen-setup            # 설정을 맞춘다
 qwen-setup --check    # 다른 점만 본다
@@ -26,7 +27,8 @@ Linux: `node libexec/qwen-setup.mjs` 를 직접 실행합니다.
 - `~/.qwen/settings.json` 의 모델·접속 주소·인증 방식과 `~/.qwen/.env` 를 맞춥니다. `~/.quetta` 가 있으면 그쪽도 맞춥니다.
 - 사용자가 넣은 다른 모델·MCP·훅·승인 모드는 건드리지 않습니다. 바꾸기 전에 `.bak-qwen-setup-<시각>` 으로 백업합니다.
 - `~/.quetta-mcp.env` 가 있으면 quetta-agents MCP 를 등록하고 Quetta 규칙·훅을 설치합니다.
-- 접속 주소는 `--endpoint auto`(기본)일 때 리눅스 서버는 WireGuard 내부 주소, 노트북·PC 는 `https://a-api.amcg.kr/v1` 입니다.
+- 접속 주소는 `--endpoint auto`(기본)일 때 리눅스 서버에서 WireGuard 인터페이스로 가는 경로가 있으면 내부 주소, 그 밖에는 `https://a-api.amcg.kr/v1` 입니다.
+- root 로 다른 사용자의 홈을 고치지 않습니다. 원격으로 적용할 때는 `sudo -u <사용자> -H qwen-setup` 으로 그 사용자로 실행합니다.
 
 이 저장소에는 API 키가 없습니다. 키는 환경변수 `QWEN_CODE_API_KEY`·`OPENAI_API_KEY`, `~/.qwen/.env`, `~/.quetta/.env` 에서 읽고, 없으면 입력을 받습니다.
 

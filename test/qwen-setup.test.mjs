@@ -109,3 +109,15 @@ test('refuses to write through a symlinked settings.json', async () => {
   assert.equal(fs.readFileSync(target, 'utf8'), '{}');
   fs.rmSync(home, { recursive: true, force: true });
 });
+
+test('skips a symlinked .qwen directory', async () => {
+  if (process.platform === 'win32') return;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qs-'));
+  const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'qs-other-'));
+  fs.symlinkSync(elsewhere, path.join(home, '.qwen'));
+  const r = await run(['--home', home, '--endpoint', 'http://127.0.0.1:9/v1'], { PATH: path.dirname(process.execPath), HOME: home, [ENV_KEY]: 'k' });
+  assert.match(r.out, /심볼릭 링크라 건너뜁니다/);
+  assert.deepEqual(fs.readdirSync(elsewhere), []);
+  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(elsewhere, { recursive: true, force: true });
+});

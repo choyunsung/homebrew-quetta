@@ -5,9 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.1.1';
 export const MODEL = 'qwen3.8-27b';
 export const ENDPOINTS = {
   internal: 'http://10.66.66.19:8000/v1',
@@ -114,7 +115,7 @@ export function applySettings(cur, { baseUrl, uvx }) {
     const merged = { ...p, baseUrl, envKey: ENV_KEY, generationConfig: { ...want.generationConfig, ...gc } };
     if (JSON.stringify(merged) !== JSON.stringify(p)) {
       list[i] = merged;
-      changes.push('modelProviders.openai[' + MODEL + '] 주소·키 이름');
+      changes.push('modelProviders.openai[' + MODEL + '] 보완');
     }
   }
   s.modelProviders.openai = list;
@@ -141,14 +142,13 @@ function readText(p) {
   }
 }
 
-// 링크를 따라 쓰지 않는다. 같은 폴더 임시 파일에 쓰고 바꿔 끼운다.
-function writeSafe(p, text, mode, owner) {
+// 링크를 따라 쓰지 않는다. 같은 폴더의 예측할 수 없는 이름의 새 파일('wx')에 쓰고 바꿔 끼운다.
+function writeSafe(p, text, mode) {
   const st = fs.lstatSync(p, { throwIfNoEntry: false });
   if (st && st.isSymbolicLink()) throw new Error(p + ' 는 심볼릭 링크라 쓰지 않습니다');
-  const tmp = path.join(path.dirname(p), '.' + path.basename(p) + '.qwen-setup-' + process.pid);
+  const tmp = path.join(path.dirname(p), '.' + path.basename(p) + '.' + randomBytes(6).toString('hex'));
   fs.writeFileSync(tmp, text, { mode: mode ?? (st ? st.mode & 0o777 : 0o644), flag: 'wx' });
   try {
-    if (owner) fs.chownSync(tmp, owner.uid, owner.gid);
     fs.renameSync(tmp, p);
   } catch (e) {
     fs.rmSync(tmp, { force: true });
@@ -156,9 +156,20 @@ function writeSafe(p, text, mode, owner) {
   }
 }
 
+// 백업도 링크를 따라가지 않는 새 파일로 만든다(copyFileSync 는 대상이 링크면 따라간다).
+function backup(p, text, stamp) {
+  fs.writeFileSync(p + '.bak-qwen-setup-' + stamp + '-' + randomBytes(3).toString('hex'), text, { mode: 0o600, flag: 'wx' });
+}
+
+// WireGuard 로 가는 경로가 있을 때만 내부 주소(평문 HTTP)에 키를 보낸다. 다른 망에서 같은 IP 를 쓰는 장비에 키가 새지 않게.
+function viaWireGuard(ip) {
+  const r = spawnSync('ip', ['route', 'get', ip], { encoding: 'utf8' });
+  return r.status === 0 && /\bdev\s+wg\S*/.test(r.stdout || '');
+}
+
 function which(name, home = os.homedir()) {
   const exts = process.platform === 'win32' ? ['.exe', '.cmd', ''] : [''];
-  const dirs = [path.join(home, '.local', 'bin'), ...(process.env.PATH || '').split(path.delimiter), '/opt/homebrew/bin', '/usr/local/bin'];
+  const dirs = [...(process.env.PATH || '').split(path.delimiter), path.join(home, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
   for (const d of dirs) for (const e of exts) {
     const f = path.join(d, name + e);
     try {
@@ -243,8 +254,12 @@ export async function main(argv) {
   if (o.help) return process.stdout.write(HELP), 0;
   if (o.version) return console.log('qwen-setup ' + VERSION), 0;
   const home = o.home;
-  const hst = fs.statSync(home);
-  const owner = process.getuid && process.getuid() === 0 && hst.uid !== 0 ? { uid: hst.uid, gid: hst.gid } : null;
+  const hst = fs.lstatSync(home);
+  // root 가 남의 홈을 고치면 그 사용자가 걸어 둔 링크를 따라 시스템 파일을 덮어쓸 수 있다. 그 사용자로 돌게 한다.
+  if (process.getuid && process.getuid() === 0 && (hst.uid !== 0 || hst.isSymbolicLink())) {
+    console.error('  ✗ root 로 다른 사용자 홈(' + home + ')을 고치지 않습니다. 그 사용자로 실행하세요: sudo -u <사용자> -H qwen-setup');
+    return 2;
+  }
   const dirs = [path.join(home, '.qwen')];
   if (fs.existsSync(path.join(home, '.quetta'))) dirs.push(path.join(home, '.quetta'));
   const qwenBin = which('qwen');
@@ -267,7 +282,7 @@ export async function main(argv) {
   else if (o.endpoint && o.endpoint !== 'auto') baseUrl = o.endpoint.replace(/\/+$/, '');
   else {
     // 노트북·PC 는 WireGuard 가 꺼지면 내부 주소가 끊기므로 어디서나 되는 공개 주소를 쓴다.
-    const server = process.platform === 'linux';
+    const server = process.platform === 'linux' && viaWireGuard(new URL(ENDPOINTS.internal).hostname);
     baseUrl = server && (await probe(ENDPOINTS.internal, found.key)) === 200 ? ENDPOINTS.internal : ENDPOINTS.public;
   }
   const code = await probe(baseUrl, found.key);
@@ -285,10 +300,13 @@ export async function main(argv) {
   let drift = 0;
   const stamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
   for (const d of dirs) {
-    if (!o.check && !fs.existsSync(d)) {
-      fs.mkdirSync(d, { recursive: true, mode: 0o755 });
-      if (owner) fs.chownSync(d, owner.uid, owner.gid);
+    const dst = fs.lstatSync(d, { throwIfNoEntry: false });
+    if (dst && dst.isSymbolicLink()) {
+      console.error('  ✗ ' + d + ' 는 심볼릭 링크라 건너뜁니다');
+      drift++;
+      continue;
     }
+    if (!o.check && !dst) fs.mkdirSync(d, { recursive: true, mode: 0o755 });
     const sp = path.join(d, 'settings.json');
     const raw = readText(sp);
     let cur = {};
@@ -316,19 +334,17 @@ export async function main(argv) {
     console.log((o.check ? '  ≠ ' : '  ✓ ') + d + ': ' + all.join(', '));
     if (o.check) continue;
     if (changes.length) {
-      if (raw !== null) fs.copyFileSync(sp, sp + '.bak-qwen-setup-' + stamp);
-      writeSafe(sp, JSON.stringify(settings, null, 2) + '\n', undefined, owner);
+      if (raw !== null) backup(sp, raw, stamp);
+      writeSafe(sp, JSON.stringify(settings, null, 2) + '\n');
     }
     if (envChanges.length) {
-      if (envRaw) fs.copyFileSync(ep, ep + '.bak-qwen-setup-' + stamp);
-      writeSafe(ep, updateEnv(envRaw, wantEnv), 0o600, owner);
+      if (envRaw) backup(ep, envRaw, stamp);
+      writeSafe(ep, updateEnv(envRaw, wantEnv), 0o600);
       fs.chmodSync(ep, 0o600);
     }
   }
 
-  // root 가 남의 홈에 uvx 를 돌리면 그 사용자의 uv 캐시가 root 소유가 되어 이후 /quetta-update 가 막힌다.
-  if (!o.check && o.rules && uvx && owner) console.log('  - 다른 사용자 홈이라 규칙·훅 설치는 건너뜁니다. 그 사용자로 qwen-setup 을 다시 실행하세요.');
-  if (!o.check && o.rules && uvx && !owner) {
+  if (!o.check && o.rules && uvx) {
     console.log('  Quetta 규칙·훅 설치(quetta-agents-mcp --write-claude-md)…');
     const env = { ...process.env, HOME: home, USERPROFILE: process.platform === 'win32' ? home : process.env.USERPROFILE };
     const r = spawnSync(uvx, ['--refresh', ...mcpEntry(uvx).args, '--write-claude-md'], { env, encoding: 'utf8', timeout: 600000 });
