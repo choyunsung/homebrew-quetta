@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '0.1.4';
+export const VERSION = '0.1.5';
 export const MODEL = 'qwen3.8-27b';
 export const ENDPOINTS = {
   internal: 'http://10.66.66.19:8000/v1',
@@ -70,10 +70,17 @@ export function providerEntry(baseUrl) {
   };
 }
 
-export function mcpEntry(uvx) {
+// 윈도우는 서명 없는 콘솔 실행 파일(quetta-agents-mcp.exe)이 막히는 PC 가 있어 quetta-agents-mcp 가
+// python -m 으로 등록한다(_fix_windows_launchers). 그 형태를 바꾸지 않는다 — 2026-12-05 0.1.4 가 두 대에서 바꿨다.
+export function mcpArgs(platform = process.platform) {
+  const entry = platform === 'win32' ? ['python', '-m', 'quetta_agents_mcp.server'] : ['quetta-agents-mcp'];
+  return ['--python', '3.11', '--with', 'mcp<2.0.0', '--from', MCP_URL, ...entry];
+}
+
+export function mcpEntry(uvx, platform = process.platform) {
   return {
     command: uvx,
-    args: ['--python', '3.11', '--with', 'mcp<2.0.0', '--from', MCP_URL, 'quetta-agents-mcp'],
+    args: mcpArgs(platform),
     env: {
       QUETTA_GATEWAY_URL: 'https://rag.quetta-soft.com',
       QUETTA_ORCHESTRATOR_URL: 'https://rag.quetta-soft.com/orchestrator',
@@ -87,7 +94,7 @@ export function mcpEntry(uvx) {
 }
 
 // 바꿀 항목만 고친 사본과 바뀐 항목 목록을 돌려준다. 사용자가 넣은 다른 모델·MCP·훅·승인 모드는 건드리지 않는다.
-export function applySettings(cur, { baseUrl, uvx }) {
+export function applySettings(cur, { baseUrl, uvx, platform = process.platform }) {
   const s = structuredClone(isObj(cur) ? cur : {});
   const changes = [];
   const set = (label, ok, fn) => {
@@ -127,8 +134,10 @@ export function applySettings(cur, { baseUrl, uvx }) {
   if (uvx) {
     if (!isObj(s.mcpServers)) s.mcpServers = {};
     const cur2 = s.mcpServers['quetta-agents'];
-    const want2 = mcpEntry(uvx);
-    const okShape = isObj(cur2) && Array.isArray(cur2.args) && cur2.args.includes(MCP_URL) && cur2.args.includes('mcp<2.0.0');
+    const want2 = mcpEntry(uvx, platform);
+    const a = isObj(cur2) && Array.isArray(cur2.args) ? cur2.args : [];
+    const winOk = platform !== 'win32' || a.slice(-3).join(' ') === 'python -m quetta_agents_mcp.server';
+    const okShape = a.includes(MCP_URL) && a.includes('mcp<2.0.0') && winOk;
     set('mcpServers.quetta-agents', okShape, () => (s.mcpServers['quetta-agents'] = isObj(cur2) ? { ...cur2, command: want2.command, args: want2.args, env: { ...want2.env, ...(cur2.env || {}) } } : want2));
   }
   return { settings: s, changes };
@@ -383,7 +392,7 @@ export async function main(argv) {
   if (!o.check && o.rules && uvx) {
     console.log('  Quetta 규칙·훅 설치(quetta-agents-mcp --write-claude-md)…');
     const env = { ...process.env, HOME: home, USERPROFILE: process.platform === 'win32' ? home : process.env.USERPROFILE };
-    const r = spawnSync(uvx, ['--refresh', ...mcpEntry(uvx).args, '--write-claude-md'], { env, encoding: 'utf8', timeout: 600000 });
+    const r = spawnSync(uvx, ['--refresh', ...mcpArgs(), '--write-claude-md'], { env, encoding: 'utf8', timeout: 600000 });
     const tail = ((r.stdout || '') + (r.stderr || '')).trim().split(/\r?\n/).slice(-2).join(' / ');
     console.log(r.status === 0 ? '  ✓ 규칙·훅 설치됨' : '  ! 규칙·훅 설치 실패(설정은 적용됨): ' + tail);
   }

@@ -162,3 +162,13 @@ test('a rejected first key falls through to a later one that works', async () =>
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('Windows keeps the python -m launcher form and repairs the console-script form', () => {
+  const bad = { mcpServers: { 'quetta-agents': { command: 'C:/u/uvx.exe', args: ['--python', '3.11', '--with', 'mcp<2.0.0', '--from', MCP_URL, 'quetta-agents-mcp'] } } };
+  const fixed = applySettings(bad, { baseUrl: 'https://a/v1', uvx: 'C:/u/uvx.exe', platform: 'win32' }).settings;
+  assert.deepEqual(fixed.mcpServers['quetta-agents'].args.slice(-3), ['python', '-m', 'quetta_agents_mcp.server']);
+  const again = applySettings(fixed, { baseUrl: 'https://a/v1', uvx: 'C:/u/uvx.exe', platform: 'win32' });
+  assert.ok(!again.changes.includes('mcpServers.quetta-agents'));
+  const mac = applySettings(fixed, { baseUrl: 'https://a/v1', uvx: '/u/uvx', platform: 'darwin' });
+  assert.ok(!mac.changes.includes('mcpServers.quetta-agents'), 'python -m form is accepted elsewhere too');
+});
