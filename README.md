@@ -27,7 +27,7 @@ Linux: `node libexec/qwen-setup.mjs` 를 직접 실행합니다.
 - `~/.qwen/settings.json` 의 모델·접속 주소·인증 방식과 `~/.qwen/.env` 를 맞춥니다. `~/.quetta` 가 있으면 그쪽도 맞춥니다.
 - 사용자가 넣은 다른 모델·MCP·훅·승인 모드는 건드리지 않습니다. 바꾸기 전에 `.bak-qwen-setup-<시각>` 으로 백업합니다.
 - `~/.quetta-mcp.env` 가 있으면 quetta-agents MCP 를 등록하고 Quetta 규칙·훅을 설치합니다.
-- 접속 주소는 `--endpoint auto`(기본)일 때 리눅스 서버에서 WireGuard 인터페이스로 가는 경로가 있으면 내부 주소, 그 밖에는 `https://a-api.amcg.kr/v1` 입니다.
+- 접속 주소는 `--endpoint auto`(기본)일 때 리눅스 서버에서 WireGuard 인터페이스로 가는 경로가 있으면(또는 그 주소가 자기 자신이면) 내부 주소, 맥·윈도우와 그 밖에는 `https://a-api.amcg.kr/v1` 입니다.
 - root 로 다른 사용자의 홈을 고치지 않습니다. 원격으로 적용할 때는 `sudo -u <사용자> -H qwen-setup` 으로 그 사용자로 실행합니다.
 
 이 저장소에는 API 키가 없습니다. 키는 환경변수 `QWEN_CODE_API_KEY`·`OPENAI_API_KEY`, `~/.qwen/.env`, `~/.quetta/.env` 에서 읽어 접속이 되는 것을 고릅니다. 모두 거부되면 Quetta 관리형 시크릿(마스터로 승인된 기기만 읽을 수 있음)에서 받고, 그래도 없으면 입력을 받습니다.

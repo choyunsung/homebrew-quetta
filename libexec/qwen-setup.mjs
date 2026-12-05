@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '0.1.3';
+export const VERSION = '0.1.4';
 export const MODEL = 'qwen3.8-27b';
 export const ENDPOINTS = {
   internal: 'http://10.66.66.19:8000/v1',
@@ -162,19 +162,14 @@ function backup(p, text, stamp) {
 }
 
 // WireGuard 로 가는 경로가 있을 때만 내부 주소(평문 HTTP)에 키를 보낸다. 다른 망에서 같은 IP 를 쓰는 장비에 키가 새지 않게.
-// 2026-12-05 nvidia-a100: 내부 주소가 자기 자신이면 경로가 'local … dev lo' 로 나와 WireGuard 로 보지 않았다.
-// 맥은 WireGuard 가 utun 인터페이스로 잡힌다.
+// 리눅스 서버만 자동으로 내부 주소를 쓴다. 맥·윈도우는 utun 같은 인터페이스 이름만으로 WireGuard 를 가릴 수 없어
+// 자동으로 보내지 않는다(필요하면 --endpoint internal). 'local' 경로는 이 기기 자신의 WireGuard 주소다 —
+// 2026-12-05 nvidia-a100 이 자기 주소를 내부로 보지 않아 a-api 로 바뀌었다.
 function viaWireGuard(ip) {
-  if (process.platform === 'linux') {
-    const r = spawnSync('ip', ['route', 'get', ip], { encoding: 'utf8' });
-    const out = r.stdout || '';
-    return r.status === 0 && (/^local\s/.test(out) || /\bdev\s+wg\S*/.test(out));
-  }
-  if (process.platform === 'darwin') {
-    const r = spawnSync('route', ['-n', 'get', ip], { encoding: 'utf8' });
-    return r.status === 0 && /interface:\s*utun\d+/.test(r.stdout || '');
-  }
-  return false;
+  if (process.platform !== 'linux') return false;
+  const r = spawnSync('ip', ['route', 'get', ip], { encoding: 'utf8' });
+  const out = r.stdout || '';
+  return r.status === 0 && (/^local\s/.test(out) || /\bdev\s+wg\S*/.test(out));
 }
 
 function which(name, home = os.homedir()) {
@@ -220,10 +215,11 @@ export function findKeys(dirs, environ = process.env) {
 async function managedKey(home) {
   const env = parseEnv(readText(path.join(home, '.quetta-mcp.env')) || '');
   const gw = (env.QUETTA_GATEWAY_URL || 'https://rag.quetta-soft.com').replace(/\/+$/, '');
-  if (!env.QUETTA_API_KEY || !gw.startsWith('https://')) return null;
+  const qkey = env.QUETTA_API_KEY || env.QUETTA_CLIENT_KEY;
+  if (!qkey || !gw.startsWith('https://')) return null;
   try {
     const r = await fetch(gw + '/admin/secrets/' + ENV_KEY + '/value', {
-      headers: { Authorization: 'Bearer ' + env.QUETTA_API_KEY, 'User-Agent': 'qwen-setup/' + VERSION },
+      headers: { Authorization: 'Bearer ' + qkey, 'User-Agent': 'qwen-setup/' + VERSION },
       signal: AbortSignal.timeout(10000),
     });
     if (r.status !== 200) return null;
@@ -305,8 +301,8 @@ export async function main(argv) {
   if (o.endpoint === 'internal' || o.endpoint === 'public') order = [ENDPOINTS[o.endpoint]];
   else if (o.endpoint && o.endpoint !== 'auto') order = [o.endpoint.replace(/\/+$/, '')];
   else if (process.platform === 'linux' && wg) order = [ENDPOINTS.internal, ENDPOINTS.public];
-  // 노트북·PC 는 WireGuard 가 꺼지면 내부 주소가 끊기므로 공개 주소를 먼저 쓰고, 공개 주소가 이 키를 받지 않을 때만 내부로 간다.
-  else order = wg ? [ENDPOINTS.public, ENDPOINTS.internal] : [ENDPOINTS.public];
+  // 노트북·PC 는 WireGuard 가 꺼지면 내부 주소가 끊기므로 공개 주소를 쓴다.
+  else order = [ENDPOINTS.public];
 
   const tryAll = async (cands) => {
     for (const url of order) for (const c of cands) {
@@ -331,7 +327,6 @@ export async function main(argv) {
   }
   const { baseUrl, found } = pick;
   console.log('  키: ' + found.from + ' · 접속 주소: ' + baseUrl + ' → 200 정상');
-  if (baseUrl === ENDPOINTS.internal && process.platform !== 'linux') console.log('  ! 공개 주소가 이 키를 받지 않아 WireGuard 내부 주소로 맞췄습니다. WireGuard 가 꺼지면 접속되지 않습니다.');
 
   const hasQuettaKey = fs.existsSync(path.join(home, '.quetta-mcp.env'));
   const uvx = o.mcp && hasQuettaKey ? which('uvx', home) : null;
