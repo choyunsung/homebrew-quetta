@@ -253,3 +253,17 @@ test('end to end: a stale key exported from the shell rc is fixed and reported i
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('a version-pinned quetta-agents-mcp URL is kept, not reverted to -latest', () => {
+  const pinned = 'https://s3.quetta-soft.com/builds/quetta-agents-mcp/quetta_agents_mcp-0.16.107.tar.gz';
+  const cur = { mcpServers: { 'quetta-agents': { command: 'C:/u/uvx.exe', args: ['--python', '3.11', '--with', 'mcp<2.0.0', '--from', pinned, 'python', '-m', 'quetta_agents_mcp.server'] } } };
+  const r = applySettings(cur, { baseUrl: 'https://a/v1', uvx: 'C:/u/uvx.exe', platform: 'win32' });
+  assert.ok(!r.changes.includes('mcpServers.quetta-agents'), r.changes.join(','));
+  assert.ok(r.settings.mcpServers['quetta-agents'].args.includes(pinned));
+  const bad = { mcpServers: { 'quetta-agents': { command: 'C:/u/uvx.exe', args: ['--python', '3.11', '--with', 'mcp<2.0.0', '--from', pinned, 'quetta-agents-mcp'] } } };
+  const fixed = applySettings(bad, { baseUrl: 'https://a/v1', uvx: 'C:/u/uvx.exe', platform: 'win32' });
+  assert.ok(fixed.changes.includes('mcpServers.quetta-agents'));
+  assert.ok(fixed.settings.mcpServers['quetta-agents'].args.includes(pinned), 'repair keeps the pinned URL');
+  const other = applySettings({ mcpServers: { 'quetta-agents': { command: 'x', args: ['--from', 'https://evil.example/quetta_agents_mcp-9.tar.gz', 'mcp<2.0.0', 'quetta-agents-mcp'] } } }, { baseUrl: 'https://a/v1', uvx: '/u/uvx', platform: 'darwin' });
+  assert.ok(other.settings.mcpServers['quetta-agents'].args.includes(MCP_URL), 'unknown hosts are replaced');
+});

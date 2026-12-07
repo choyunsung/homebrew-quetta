@@ -17,6 +17,9 @@ export const ENDPOINTS = {
 export const ENV_KEY = 'QWEN_CODE_API_KEY';
 export const MCP_URL = 'https://s3.quetta-soft.com/builds/quetta-agents-mcp/quetta-agents-mcp-latest.tar.gz';
 const KEY_NAMES = [ENV_KEY, 'OPENAI_API_KEY'];
+// quetta-agents-mcp self-update 는 -latest 를 버전 고정 URL 로 바꾼다. uvx 가 -latest URL 의 환경을 영구 재사용해 새 버전이 안 들어와서다
+// (2026-12-07 quetta-agents-mcp 0.16.107). 고정 URL 을 -latest 로 되돌리지 않는다.
+export const MCP_URL_RE = /^https:\/\/s3\.quetta-soft\.com\/builds\/quetta-agents-mcp\/(?:quetta-agents-mcp-latest|quetta_agents_mcp-\d[\w.]*)\.tar\.gz$/;
 
 export function stripBom(s) {
   return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
@@ -72,15 +75,15 @@ export function providerEntry(baseUrl) {
 
 // 윈도우는 서명 없는 콘솔 실행 파일(quetta-agents-mcp.exe)이 막히는 PC 가 있어 quetta-agents-mcp 가
 // python -m 으로 등록한다(_fix_windows_launchers). 그 형태를 바꾸지 않는다 — 2026-12-05 0.1.4 가 두 대에서 바꿨다.
-export function mcpArgs(platform = process.platform) {
+export function mcpArgs(platform = process.platform, url = MCP_URL) {
   const entry = platform === 'win32' ? ['python', '-m', 'quetta_agents_mcp.server'] : ['quetta-agents-mcp'];
-  return ['--python', '3.11', '--with', 'mcp<2.0.0', '--from', MCP_URL, ...entry];
+  return ['--python', '3.11', '--with', 'mcp<2.0.0', '--from', url, ...entry];
 }
 
-export function mcpEntry(uvx, platform = process.platform) {
+export function mcpEntry(uvx, platform = process.platform, url = MCP_URL) {
   return {
     command: uvx,
-    args: mcpArgs(platform),
+    args: mcpArgs(platform, url),
     env: {
       QUETTA_GATEWAY_URL: 'https://rag.quetta-soft.com',
       QUETTA_ORCHESTRATOR_URL: 'https://rag.quetta-soft.com/orchestrator',
@@ -156,10 +159,10 @@ export function applySettings(cur, { baseUrl, uvx, platform = process.platform, 
   if (uvx) {
     if (!isObj(s.mcpServers)) s.mcpServers = {};
     const cur2 = s.mcpServers['quetta-agents'];
-    const want2 = mcpEntry(uvx, platform);
     const a = isObj(cur2) && Array.isArray(cur2.args) ? cur2.args : [];
+    const want2 = mcpEntry(uvx, platform, a.find((x) => MCP_URL_RE.test(x)) || MCP_URL);
     const winOk = platform !== 'win32' || a.slice(-3).join(' ') === 'python -m quetta_agents_mcp.server';
-    const okShape = a.includes(MCP_URL) && a.includes('mcp<2.0.0') && winOk;
+    const okShape = a.some((x) => MCP_URL_RE.test(x)) && a.includes('mcp<2.0.0') && winOk;
     set('mcpServers.quetta-agents', okShape, () => (s.mcpServers['quetta-agents'] = isObj(cur2) ? { ...cur2, command: want2.command, args: want2.args, env: { ...want2.env, ...(cur2.env || {}) } } : want2));
   }
   if (pruneTools) {
