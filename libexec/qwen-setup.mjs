@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '0.1.6';
+export const VERSION = '0.1.7';
 export const MODEL = 'qwen3.8-27b';
 export const ENDPOINTS = {
   internal: 'http://10.66.66.19:8000/v1',
@@ -271,6 +271,71 @@ async function managedKey(home) {
   }
 }
 
+// 셸 시작 파일의 export 줄과 Windows 사용자 환경변수는 .env 보다 먼저 읽힌다. qwen 은 이미 있는 환경변수를 .env 로 덮지 않아서
+// 여기에 옛 키가 남으면 .env 를 고쳐도 401 이다(2026-12-05 맥북에어2·DESKTOP-K4NR6K9, 2026-12-07 사무실 Windows PC).
+export const RC_FILES = ['.zshenv', '.zprofile', '.zshrc', '.bash_profile', '.bashrc', '.profile'];
+
+export function staleKeyNames(environ, key) {
+  return KEY_NAMES.filter((k) => environ[k] && environ[k] !== key);
+}
+
+// export NAME=값 줄의 값만 바꾼다. 다른 줄·주석·따옴표 없는 형태는 그대로 둔다.
+export function replaceExports(text, key) {
+  const names = [];
+  const out = text.replace(/^(\s*export\s+)([A-Za-z_][A-Za-z0-9_]*)=(["']?)([^"'\s#]*)\3([ \t]*(?:#.*)?)$/gm, (line, pre, name, q, val, rest) => {
+    if (!KEY_NAMES.includes(name) || !val || val === key || val.startsWith('$')) return line;
+    names.push(name);
+    return pre + name + '=' + q + key + q + rest;
+  });
+  return { text: out, names };
+}
+
+function fixShellRc(home, key, check, stamp) {
+  let n = 0;
+  for (const f of RC_FILES) {
+    const p = path.join(home, f);
+    const st = fs.lstatSync(p, { throwIfNoEntry: false });
+    if (!st || !st.isFile()) continue;
+    const raw = readText(p);
+    const { text, names } = replaceExports(raw, key);
+    if (!names.length) continue;
+    n += names.length;
+    console.log((check ? '  ≠ ' : '  ✓ ') + p + ': export ' + names.join(', ') + (check ? ' 가 다른 키' : ' 를 새 키로'));
+    if (check) continue;
+    backup(p, raw, stamp);
+    writeSafe(p, text, st.mode & 0o777);
+  }
+  return n;
+}
+
+// 키 값은 명령줄에 싣지 않고 자식 프로세스 환경변수로 넘긴다.
+function winUserEnv(name, value) {
+  const ps = value === undefined
+    ? "[Console]::Out.Write([Environment]::GetEnvironmentVariable('" + name + "','User'))"
+    : "[Environment]::SetEnvironmentVariable('" + name + "',$env:QWEN_SETUP_VALUE,'User')";
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+    encoding: 'utf8', timeout: 30000, windowsHide: true, env: { ...process.env, QWEN_SETUP_VALUE: value || '' },
+  });
+  return r.status === 0 ? (r.stdout || '').trim() : null;
+}
+
+function fixWindowsEnv(key, check) {
+  let n = 0;
+  for (const name of KEY_NAMES) {
+    const cur = winUserEnv(name);
+    if (!cur || cur === key) continue;
+    n++;
+    if (check) {
+      console.log('  ≠ Windows 사용자 환경변수 ' + name + ' 가 다른 키');
+      continue;
+    }
+    winUserEnv(name, key);
+    const ok = winUserEnv(name) === key;
+    console.log(ok ? '  ✓ Windows 사용자 환경변수 ' + name + ' 를 새 키로' : '  ✗ Windows 사용자 환경변수 ' + name + ' 를 바꾸지 못했습니다(시스템 설정 > 환경 변수에서 직접 고치세요)');
+  }
+  return n;
+}
+
 async function askKey() {
   if (!process.stdin.isTTY) return null;
   process.stdout.write('qwen API 키를 입력하세요(화면에 보이지 않음): ');
@@ -421,6 +486,13 @@ export async function main(argv) {
       writeSafe(ep, updateEnv(envRaw, wantEnv), 0o600);
       fs.chmodSync(ep, 0o600);
     }
+  }
+
+  const persistent = process.platform === 'win32' ? fixWindowsEnv(found.key, o.check) : fixShellRc(home, found.key, o.check, stamp);
+  drift += persistent;
+  const stale = staleKeyNames(process.env, found.key);
+  if (stale.length && !o.check) {
+    console.log('  ! 지금 이 창의 환경변수 ' + stale.join(', ') + ' 는 옛 키입니다. qwen 이 이 값을 먼저 쓰므로 새 터미널 창을 열고 실행하세요.');
   }
 
   if (!o.check && o.rules && uvx) {

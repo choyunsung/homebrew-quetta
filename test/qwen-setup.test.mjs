@@ -6,7 +6,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { applySettings, updateEnv, parseEnv, findKeys, MODEL, MCP_URL, ENV_KEY, DENY_TOOLS, QUETTA_EXCLUDE_TOOLS } from '../libexec/qwen-setup.mjs';
+import { applySettings, updateEnv, parseEnv, findKeys, replaceExports, staleKeyNames, MODEL, MCP_URL, ENV_KEY, DENY_TOOLS, QUETTA_EXCLUDE_TOOLS } from '../libexec/qwen-setup.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../libexec/qwen-setup.mjs', import.meta.url));
 
@@ -198,4 +198,58 @@ test('Windows keeps the python -m launcher form and repairs the console-script f
   assert.ok(!again.changes.includes('mcpServers.quetta-agents'));
   const mac = applySettings(fixed, { baseUrl: 'https://a/v1', uvx: '/u/uvx', platform: 'darwin' });
   assert.ok(!mac.changes.includes('mcpServers.quetta-agents'), 'python -m form is accepted elsewhere too');
+});
+
+test('replaceExports swaps only stale key exports and keeps quotes, comments and references', () => {
+  const rc = [
+    'export PATH=/x:$PATH',
+    'export OPENAI_API_KEY="old" # qwen',
+    "export QWEN_CODE_API_KEY='good'",
+    'export OPENAI_API_KEY=$MY_KEY',
+    '# export OPENAI_API_KEY=old',
+    'OPENAI_API_KEY=old',
+  ].join('\n');
+  const { text, names } = replaceExports(rc, 'good');
+  assert.deepEqual(names, ['OPENAI_API_KEY']);
+  const lines = text.split('\n');
+  assert.equal(lines[1], 'export OPENAI_API_KEY="good" # qwen');
+  assert.equal(lines[3], 'export OPENAI_API_KEY=$MY_KEY');
+  assert.equal(lines[4], '# export OPENAI_API_KEY=old');
+  assert.equal(lines[5], 'OPENAI_API_KEY=old', 'not an export, left alone');
+  assert.equal(replaceExports(text, 'good').names.length, 0, 'idempotent');
+});
+
+test('staleKeyNames lists inherited key variables that differ from the working key', () => {
+  assert.deepEqual(staleKeyNames({ OPENAI_API_KEY: 'old', QWEN_CODE_API_KEY: 'good' }, 'good'), ['OPENAI_API_KEY']);
+  assert.deepEqual(staleKeyNames({}, 'good'), []);
+});
+
+test('end to end: a stale key exported from the shell rc is fixed and reported in the current window', { skip: process.platform === 'win32' }, async () => {
+  const srv = http.createServer((req, res) => {
+    res.statusCode = req.headers.authorization === 'Bearer good' ? 200 : 401;
+    res.end('{}');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const url = 'http://127.0.0.1:' + srv.address().port + '/v1';
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qs-'));
+  fs.mkdirSync(path.join(home, '.qwen'));
+  fs.writeFileSync(path.join(home, '.qwen', '.env'), 'QWEN_CODE_API_KEY=good\n');
+  fs.writeFileSync(path.join(home, '.zshrc'), 'alias ll=ls\nexport OPENAI_API_KEY=old\n', { mode: 0o640 });
+  const env = { PATH: path.dirname(process.execPath), HOME: home, OPENAI_API_KEY: 'old' };
+  try {
+    const c1 = await run(['--home', home, '--endpoint', url, '--check'], env);
+    assert.equal(c1.code, 1, c1.out);
+    assert.match(c1.out, /\.zshrc: export OPENAI_API_KEY/);
+    const r = await run(['--home', home, '--endpoint', url], env);
+    assert.equal(r.code, 0, r.out);
+    assert.equal(fs.readFileSync(path.join(home, '.zshrc'), 'utf8'), 'alias ll=ls\nexport OPENAI_API_KEY=good\n');
+    assert.equal(fs.statSync(path.join(home, '.zshrc')).mode & 0o777, 0o640);
+    assert.ok(fs.readdirSync(home).some((f) => f.startsWith('.zshrc.bak-qwen-setup-')));
+    assert.match(r.out, /새 터미널 창/);
+    const c2 = await run(['--home', home, '--endpoint', url, '--check'], { ...env, OPENAI_API_KEY: 'good' });
+    assert.equal(c2.code, 0, c2.out);
+  } finally {
+    srv.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
